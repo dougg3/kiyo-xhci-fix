@@ -1,7 +1,7 @@
 #!/bin/bash
 # Offline tests for firmware-analysis/kiyo-flash.py flash-normal. The camera is simulated and the images are
 # synthetic: no USB access, no vendor firmware. Pins: the header CRC, 0x00 = burned, 0x82 = burn failed, and that
-# an image the camera would reject is never sent.
+# an image the camera would reject is never sent, nor is the ROM-boot reset; an image that overwrites the backup says so.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT/firmware-analysis/kiyo-flash.py" <<'PY'
@@ -64,13 +64,13 @@ def burn(*statuses):
     return quiet(k._flash_image, "simulated", 0, bytes(64))[0]
 
 
-def flash(img):
+def flash(img, force=True):
     Camera.statuses, Camera.sent = [0x81, 0x00], []
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "image.bin")
         with open(path, "wb") as f:
             f.write(img)
-        return quiet(k.cmd_flash_normal, argparse.Namespace(firmware=path, iqfile=None, force=True))
+        return quiet(k.cmd_flash_normal, argparse.Namespace(firmware=path, iqfile=None, force=force))
 
 
 print("F1 header CRC (0x6F91 is the published CRC-16/MCRF4XX check value for '123456789')")
@@ -92,8 +92,15 @@ print("F3 flash-normal")
 rc, _ = flash(good)
 check("good image: exit 0", rc == 0)
 check("good image: whole image sent", b"".join(d for s, d in Camera.sent if s == 3)[:len(good)] == good)
+check("good image: no ROM-boot reset", not any(s == 14 or (s == 4 and d[0] == 0x16) for s, d in Camera.sent))
 rc, _ = flash(good[:-1] + b"8")
 check("bad CRC: exit 1, nothing sent", rc == 1 and not Camera.sent)
+
+k.input = lambda *a: "n"
+_, out = flash(good, force=False)
+check("main only: no backup note; answering n sends nothing", "backup firmware" not in out and not Camera.sent)
+_, out = flash(image(b"123456789", 0x6F91, parts=(7, 8)), force=False)
+check("main + backup: warns before asking", "overwrites the backup firmware" in out and not Camera.sent)
 
 print("ok: kiyo-flash tests pass" if not fail else f"FAILED: {fail}")
 sys.exit(1 if fail else 0)

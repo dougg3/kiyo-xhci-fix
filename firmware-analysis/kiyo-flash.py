@@ -788,43 +788,8 @@ def _flash_image(usb_path, intf, fw_data, label="firmware",
         xu.close()
 
 
-def _send_dev_reset(usb_path, intf):
-    """Send full ResetToRomBoot sequence via a fresh USB connection.
-
-    The Windows updater uses a two-step reset:
-      1. DevReset: 0x16 to XU6 sel=4 (8 bytes) — prepare for reset
-      2. 500ms sleep
-      3. Mode reset: [0xFF, 0x03] to XU6 sel=14 (16 bytes) — trigger reboot
-
-    Without step 3, the device acknowledges the reset but never actually
-    reboots, so firmware written to RAM is never committed to SPI NAND.
-    """
-    XU6_UNIT = 6
-    print("\n[DevReset] Opening fresh USB connection for reset...")
-    xu = RawUsbXu(usb_path, intf)
-    try:
-        # Step 1: DevReset command
-        reset_cmd = bytes([0x16] + [0x00] * 7)
-        xu.set_cur(XU6_UNIT, 4, reset_cmd)
-        print(f"  Step 1: Sent DevReset {reset_cmd.hex()}")
-
-        # Step 2: Wait 500ms (matches Windows updater timing)
-        time.sleep(0.5)
-
-        # Step 3: Mode reset to trigger actual reboot
-        mode_reset = bytes([0xFF, 0x03] + [0x00] * 14)
-        xu.set_cur(XU6_UNIT, 14, mode_reset)
-        print(f"  Step 3: Sent mode reset {mode_reset.hex()}")
-        print("  Device should reboot now.")
-    except OSError as e:
-        # Device may disconnect immediately during reset — that's expected
-        print(f"  Reset sent (device may have disconnected: {e})")
-    finally:
-        xu.close()
-
-
 def _wait_for_kiyo(timeout=15):
-    """Wait for Kiyo Pro to re-enumerate after reset. Returns (path, intf) or (None, None)."""
+    """Wait for Kiyo Pro to re-enumerate after a replug. Returns (path, intf) or (None, None)."""
     print(f"\n  Waiting up to {timeout}s for device to re-enumerate...")
     for i in range(timeout):
         time.sleep(1.0)
@@ -851,12 +816,10 @@ def cmd_flash_normal(args):
       Phase 2: GET_CUR sel=3 handshake → sleep 300ms → loop SET_CUR sel=3
       Phase 3: SET_CUR sel=4 completion → poll GET_CUR sel=5 → sleep 1s
 
-    DevReset #1 — Fresh USB connection, SET_CUR sel=4 [0x16, 0, ...]
+    Replug by hand (the vendor's reset sequence is deliberately not sent)
 
     Stage 2 — Flash IQ file (if --iqfile provided):
-      Same Phase 1-3 as Stage 1, with the IQ calibration data
-
-    DevReset #2 — Fresh USB connection again
+      Same Phase 1-3 as Stage 1, with the IQ calibration data, then replug
     """
     print("=== Normal-Mode Firmware Flash ===")
     print()
@@ -896,15 +859,14 @@ def cmd_flash_normal(args):
 
     if not args.force:
         print("WARNING: This will flash new firmware to the camera.")
-        print("A bad flash can brick the device (recoverable via ROM boot mode).")
-        print("Make sure you have a backup of the original firmware.")
+        print("A bad flash can brick the device. No working USB recovery is known.")
         if iq_data:
             print(f"Will also flash IQ calibration data ({len(iq_data)} bytes).")
         else:
-            print("NOTE: No --iqfile specified. The Kiyo Pro normally requires an")
-            print("IQ file update (UpdateIQFile=1 in resources). The firmware update")
-            print("may not persist without it. Use --iqfile iqfile.lfs for the full")
-            print("update sequence.")
+            print("No --iqfile given: IQ calibration data will be left alone.")
+        parts = struct.unpack_from("<5H", fw_data, 6)[:struct.unpack_from("<H", fw_data, 4)[0]]
+        if 8 in parts:
+            print("NOTE: this image also overwrites the backup firmware (partition 8).")
         print()
         try:
             confirm = input("Continue? [y/N] ").strip().lower()
@@ -925,8 +887,11 @@ def cmd_flash_normal(args):
         print("\nERROR: Firmware flash failed.")
         return 1
 
-    # DevReset #1 — fresh USB connection
-    _send_dev_reset(usb_path, intf)
+    # No ResetToRomBoot sequence here: there is no known way back over USB if
+    # it works. The user replugs the camera instead.
+    if iq_data:
+        print("\nUnplug the camera, wait 5 seconds and plug it back in.")
+        input("Press Enter once it is plugged in... ")
 
     # === Stage 2: Flash IQ file (if provided) ===
     if iq_data:
@@ -935,10 +900,10 @@ def cmd_flash_normal(args):
         print("STAGE 2: Flashing IQ calibration data")
         print("=" * 50)
 
-        # Wait for device to re-enumerate after first DevReset
+        # Wait for device to re-enumerate after the replug
         usb_path, intf = _wait_for_kiyo(timeout=15)
         if not usb_path:
-            print("ERROR: Device did not re-enumerate after DevReset.")
+            print("ERROR: Device did not re-enumerate after the replug.")
             print("Try unplugging and replugging, then flash the IQ file separately.")
             return 1
 
@@ -947,12 +912,8 @@ def cmd_flash_normal(args):
             print("\nERROR: IQ file flash failed.")
             return 1
 
-        # DevReset #2 — fresh USB connection
-        _send_dev_reset(usb_path, intf)
-
     print("\n=== Flash complete! ===")
-    print("Wait for the camera to re-enumerate (5-10 seconds).")
-    print("If it doesn't appear, unplug and replug the USB cable.")
+    print("Unplug the camera, wait 5 seconds and plug it back in to run the new image.")
     if iq_data:
         print("Both firmware and IQ calibration data were flashed.")
     return 0
@@ -1123,7 +1084,7 @@ def main():
 Examples:
   %(prog)s probe                    Check device state
   %(prog)s enter-romboot            Try to enter ROM boot mode
-  %(prog)s flash-normal --firmware patched-fwimage.bin --iqfile iqfile.lfs
+  %(prog)s flash-normal --firmware patched-fwimage.bin
                                     Flash via UVC XU (normal mode, no ROM boot)
   %(prog)s flash --updater updater.bin --firmware fwimage.bin
                                     Flash via ROM boot mode (for bricked devices)
@@ -1143,7 +1104,7 @@ Examples:
     flash_normal_p.add_argument('--firmware', required=True,
         help='Firmware image to flash (e.g., fwimage.bin)')
     flash_normal_p.add_argument('--iqfile',
-        help='IQ calibration file (iqfile.lfs) — required for Kiyo Pro')
+        help='IQ calibration file (iqfile.lfs), optional; left alone if omitted')
     flash_normal_p.add_argument('--force', '-f', action='store_true',
         help='Skip confirmation prompt')
 
