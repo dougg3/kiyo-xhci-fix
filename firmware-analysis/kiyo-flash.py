@@ -639,6 +639,26 @@ def cmd_enter_romboot(args):
     return 1
 
 
+def image_crc_ok(img, name):
+    """Check header size fields and CRC-16/MCRF4XX (0x8408, init 0xFFFF)."""
+    if len(img) < 32:
+        print(f"{name}: too short")
+        return False
+    hdr, size, stored = (struct.unpack_from("<H", img, 2)[0],
+                         struct.unpack_from("<I", img, 0x10)[0],
+                         struct.unpack_from("<H", img, 0x18)[0])
+    if hdr != 32 or hdr + size != len(img):
+        print(f"{name}: bad header or size")
+        return False
+    crc = 0xFFFF
+    for b in img[hdr:]:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x8408 if crc & 1 else crc >> 1
+    print(f"{name}: header CRC 0x{stored:04x}, calculated 0x{crc:04x}")
+    return crc == stored
+
+
 def _flash_image(usb_path, intf, fw_data, label="firmware",
                   phase1_cmd=0x30001, phase3_cmd=None):
     """Flash a single firmware image via UVC XU protocol.
@@ -723,28 +743,37 @@ def _flash_image(usb_path, intf, fw_data, label="firmware",
         print(f"  Sent: {completion.hex()}")
 
         print("  Polling sel=5 for burn status...")
-        zero_retries = 10  # DLL retries 10 times at 100ms when status=0x00
-        for attempt in range(200):  # max ~6 seconds
+        last_status = None
+        for attempt in range(4000):  # at least 2 minutes
             time.sleep(0.03)  # 30ms between polls
             status = xu.get_cur(XU6_UNIT, 5, 8)
             status_byte = status[0]
 
             if status_byte == 0x82:
-                # 0x82 = burn complete (confirmed via DLL disassembly)
-                print(f"  Status: 0x82 — burn complete!")
-                break
+                # The camera sets 0x82 when its burn routine returns an error,
+                # including a header CRC mismatch. The DLL shows
+                # "Firmware burning error" for this value.
+                print("  Status: 0x82 - BURN FAILED (rejected or write error)")
+                return False
             elif status_byte == 0x00:
-                # 0x00 = still processing — DLL waits 100ms × 10 retries
-                if zero_retries > 0:
-                    zero_retries -= 1
-                    time.sleep(0.1)  # 100ms per DLL
-                else:
-                    print("  Status: 0x00 persists — still processing...")
-            else:
-                # 0x81 or other = intermediate state, keep polling
-                print(f"  Status: 0x{status_byte:02x} (intermediate, waiting for 0x82)...")
+                # 0x00 = burn routine returned success. Like the DLL, wait 1s
+                # if it shows on the first poll, then read it again.
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                print("  Status: 0x00 - burn succeeded")
+                break
+            elif status_byte == 0x80:
+                # Idle, or the camera refused because video is streaming
+                # (firmware: "[ERR] DL_FW_FINISH. Becuase preview enable.")
+                print("  Status: 0x80 - idle/refused. Close all camera apps, then")
+                print("  replug and check the descriptor before trying again.")
+                return False
+            elif status_byte != last_status:
+                print(f"  Status: 0x{status_byte:02x} (busy, waiting)...")
+            last_status = status_byte
         else:
-            print("  WARNING: Polling timed out (never reached 0x82)")
+            print("  WARNING: Polling timed out (no success or failure reported)")
             return False
 
         # Windows updater sleeps 1s after burn completes before closing
@@ -850,6 +879,12 @@ def cmd_flash_normal(args):
         with open(args.iqfile, 'rb') as f:
             iq_data = f.read()
         print(f"IQ file:  {args.iqfile} ({len(iq_data)} bytes)")
+
+    # The camera rejects images whose header CRC doesn't match the payload
+    for name, img in (("firmware", fw_data), ("IQ file", iq_data)):
+        if img is not None and not image_crc_ok(img, name):
+            print("ERROR: refusing to send an image the camera would reject.")
+            return 1
 
     # Find the raw USB device
     usb_path, intf = find_kiyo_usb_path()
