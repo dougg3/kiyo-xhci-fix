@@ -229,6 +229,124 @@ interface.
 **Estimated flash time:** 64,552 chunks × ~1ms per USB control transfer
 ≈ 65 seconds for the data phase. Plus handshake + burn time.
 
+## SPI NAND Readback via FSP/RIU (Normal Mode, Verified)
+
+`kiyo-spinand-dump.py` dumps the Winbond W25N01GVZEIG SPI NAND main data area
+through normal-mode UVC XU6, without ROM boot, U-Boot, or opening the camera.
+It detaches `uvcvideo`, claims interface 0, and talks raw USB control
+transfers. On clean exit it reattaches `uvcvideo` (if it was attached).
+
+### RIU command channel
+
+XU6 selector 1 opcode `0x0a` is an ISP RIU 16-bit register read/write handler.
+The same TBB subcommand table (`04 1f 34 38 3a 67 82 9b`) is present in both
+old v1.05 and new v1.5.0.1:
+
+| Subcmd | Behavior |
+|---|---|
+| 0 | 8-bit RIU read (`addr = 0x1f000000 + bank<<9 + off<<1`) |
+| 1 | 8-bit RIU write (value in command byte 5) |
+| 2, 3 | log-only / no response change |
+| 4 | 128-byte 8-bit bank scan (stride 2, returns last byte) |
+| 5 | 16-bit RIU read (`addr = 0x1f000000 + bank<<9 + off<<2`) |
+| 6 | 16-bit RIU write (value LE in command bytes 5..6) |
+| 7 | 128-word 16-bit bank scan (stride 4, returns last word) |
+
+Only subcommands 0/5 (reads) and 1/6 (writes) are targeted; 4/7 scan whole
+register banks and **can wedge the camera** because they touch PM/clock/FSP
+windows with read side effects. Command bytes are:
+`[0x0a, subcmd, bank_lo, bank_hi, off, val_lo, val_hi, 0]` where
+`bank = (addr - 0x1f000000) >> 9` and `off = (addr & 0x1ff) >> 2` (16-bit).
+
+### FSP SPI NAND controller
+
+The firmware's flash-driver code selects the FSP/QSPI base from CHIPTOP
+register `0x1f203d20`:
+
+- `(value & 0x30) != 0` → FSP base `0x1f201a00`, QSPI base `0x1f201c00`
+- `(value & 0x30) == 0` → FSP base `0x1f002c00`, QSPI base `0x1f002e00`
+
+Relevant FSP register byte offsets from the selected base:
+
+| Offset | Register |
+|---|---|
+| `0x180` | WRITE_BUFF (2 bytes per 4-byte slot, slots at `+0,+4,+8,...`) |
+| `0x194` | READ_BUFF (2 bytes per slot, 5 slots = 10 bytes max) |
+| `0x1a8` | WRITE_SIZE |
+| `0x1ac` | READ_SIZE |
+| `0x1b0` | CTRL (`7` = ENABLE\|RESET\|INT) |
+| `0x1b4` | TRIGGER (`1`) |
+| `0x1b8` | DONE (bit0 done, bit1 AUTOCHECK_ERROR) |
+| `0x1bc` | CLEAR_DONE (`1`) |
+| `0x1d4` | CTRL2 |
+| `0x1d8` | CTRL4 |
+
+The dump path only issues read-only SPI NAND commands:
+
+1. `0x13` PGRD + 3-byte page address (`WRITE_SIZE=4`, `READ_SIZE=0`) to load a
+   page into the NAND cache.
+2. Poll `0x0F 0xC0` Get Feature (`WRITE_SIZE=2`, `READ_SIZE=1`) until status
+   bit0 (OIP) clears.
+3. `0x03` Read From Cache + 2-byte column address + dummy `0x00`
+   (`WRITE_SIZE=4`, `READ_SIZE<=10`), read the returned bytes from FSP
+   `READ_BUFF`, clear DONE, and advance the column address.
+
+Before every `TRIGGER`, the script reads back the command byte from
+`WRITE_BUFF` and verifies it is one of `0x03`, `0x0F`, `0x13`; PGRD and Get
+Feature setups are read back and checked in full. No program/erase/write
+command is ever constructed.
+
+### Usage
+
+```bash
+# Full 128 MiB main data area (65536 pages × 2048 bytes) — ~5 hours at ~7.3 KiB/s
+python3 kiyo-spinand-dump.py -o kiyo-spinand-128mb.bin
+
+# Complete raw NAND dump including the 64-byte OOB/spare area:
+# 2112 bytes/page (2048 data + 64 OOB), 132 MiB total — ~5h10m
+python3 kiyo-spinand-dump.py --oob -o kiyo-spinand-full-raw.bin
+
+# OOB/spare area only: 64 bytes/page, 4 MiB total — ~15 minutes
+python3 kiyo-spinand-dump.py --oob-only -o kiyo-spinand.oob
+
+# Resume after interruption; power-cycle first if the camera wedged
+python3 kiyo-spinand-dump.py --oob -o kiyo-spinand-full-raw.bin --resume
+
+# Dump old v1.05 firmware partition (~4.6 minutes)
+python3 kiyo-spinand-dump.py -o fw-v105-flash.bin --start 0xfc0000 --length 0x1f8370
+
+# Also re-read the range and verify it matches (doubles the time)
+python3 kiyo-spinand-dump.py -o fw-v105-flash.bin --start 0xfc0000 --length 0x1f8370 --verify
+```
+
+`--oob` writes the standard raw-page layout: each 2048-byte page is followed
+by its 64-byte spare/OOB area, so the file is 2112 bytes per page and
+138,412,032 bytes (132 MiB) for the full chip. `--start` and `--length` are
+still expressed in main-area bytes and must be multiples of 2048 for
+`--oob`/`--oob-only`. `--oob-only` writes only the 64-byte OOB area per page
+(4,194,304 bytes for the full chip), useful for pairing with an existing
+main-only dump. The spare area contains raw spare bytes as returned by the
+NAND cache, including ECC/bad-block marker data; it is not ECC-corrected.
+
+### Flash layout found on the test Kiyo Pro
+
+- Pages 0–1: MSTAR flash metadata; page 0 starts with `MSTARSEMIUSFDCIS` and
+  includes the Winbond JEDEC ID `EF AA 21`.
+- Blocks 10–15: `IPL_` image; blocks 16–21: `IPLC` image.
+- Blocks 22–23 and 25–26: `uImage` copies (magic `27 05 19 56`).
+- Block 28: U-Boot environment (`baudrate=115200...`).
+- Block 30: littlefs header/data.
+- Block 126, page 8064, flash byte `0xfc0000`: **v1.05 firmware RTK image**.
+  Stored without the 32-byte outer updater wrapper (IVT/RTK header at the
+  start of the region), length `0x1f8370` bytes, MD5
+  `553976899fb4d0aed4ee40daaea11843` — identical to bytes `[0x20:]` of the
+  archived old `fwimage_v105.bin`. Two full independent dumps of this region
+  produced the same MD5 and compared byte-for-byte identical.
+
+A default (main-only) dump is 128 MiB and omits the 64-byte spare/OOB area of
+each page; use `--oob` for the complete 132 MiB raw-page dump or `--oob-only`
+for just the 4 MiB spare area.
+
 ## Location in Firmware Binary
 
 Found in `DeviceUpdater.resources` (11.5MB .NET resource bundle
